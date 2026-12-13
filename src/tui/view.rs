@@ -160,12 +160,82 @@ fn content(app: &App, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
+fn operation_notice(app: &App) -> String {
+    if let Some(d) = &app.pending {
+        let confirm = if app.history_checked {
+            "D unlock"
+        } else {
+            "Check history, H confirm"
+        };
+        let retry = if d.row.key() == app.key() {
+            d.retry
+                .as_ref()
+                .map(|id| format!(" · R replay {id}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        format!(
+            "Unknown · {confirm}{retry} · {} {}",
+            d.row.bot.name, d.row.title
+        )
+    } else {
+        app.status.clone()
+    }
+}
+
+fn list_notice(app: &App) -> Option<String> {
+    if let Some(error) = &app.list_error {
+        let stale = if app.data.rows.is_empty() {
+            ""
+        } else {
+            " · stale rows"
+        };
+        Some(format!("List failed{stale} · r retry · {error}"))
+    } else {
+        app.data
+            .warnings
+            .first()
+            .map(|w| format!("Partial · rows may be stale · {w}"))
+    }
+}
+
+fn notice_lines(text: &str, width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let mut start = 0;
+        let mut used = 0;
+        for (index, grapheme) in line.grapheme_indices(true) {
+            let cells = grapheme.width();
+            if used > 0 && used + cells > usize::from(width) {
+                lines.push(Line::from(line[start..index].to_owned()));
+                if lines.len() == 3 {
+                    return lines;
+                }
+                start = index;
+                used = 0;
+            }
+            used += cells;
+        }
+        lines.push(Line::from(line[start..].to_owned()));
+        if lines.len() == 3 {
+            break;
+        }
+    }
+    lines
+}
+
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    let [top, body, status, hints] = Layout::vertical([
+    let operation = notice_lines(&operation_notice(app), area.width);
+    let notice = notice_lines(&list_notice(app).unwrap_or_default(), area.width);
+    let progress = app.loading.as_deref().unwrap_or_default();
+    let [top, body, loading, list_status, status, hints] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
-        Constraint::Length(1),
+        Constraint::Length(u16::from(!progress.is_empty())),
+        Constraint::Length(notice.len() as u16),
+        Constraint::Length(operation.len() as u16),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -304,35 +374,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
         }
     }
-    let message = if let Some(d) = &app.pending {
-        let confirm = if app.history_checked {
-            "D unlock"
-        } else {
-            "Check history, H confirm"
-        };
-        let retry = if d.row.key() == app.key() {
-            d.retry
-                .as_ref()
-                .map(|id| format!(" · R replay {id}"))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        format!(
-            "Unknown · {confirm}{retry} · {} {}",
-            d.row.bot.name, d.row.title
-        )
-    } else if let Some(error) = &app.list_error {
-        error.clone()
-    } else if !app.status.is_empty() {
-        app.status.clone()
-    } else {
-        app.loading
-            .clone()
-            .or_else(|| app.data.warnings.first().map(|w| format!("Partial · {w}")))
-            .unwrap_or_default()
-    };
-    f.render_widget(Paragraph::new(message).yellow(), status);
+    f.render_widget(Paragraph::new(progress).cyan(), loading);
+    for (message, area) in [(notice, list_status), (operation, status)] {
+        f.render_widget(Paragraph::new(message).yellow(), area);
+    }
     let hint = if app.editing.is_some() {
         " Ctrl+S send · Ctrl+X steer · Ctrl+E editor · Esc save draft "
     } else if app.right && app.active_item().is_some() {

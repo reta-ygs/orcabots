@@ -174,6 +174,10 @@ impl Support {
     }
 
     pub fn check(&self, row: &Row, action: Action, observe: bool, retry: bool) -> Result<()> {
+        ensure!(
+            !matches!(row.target, Target::Bot) || action == Action::New,
+            "Select a chat or press n for a new chat"
+        );
         let mail = matches!(action, Action::Mail | Action::New);
         if !mail && !matches!(row.target, Target::Chat(_)) {
             return Ok(());

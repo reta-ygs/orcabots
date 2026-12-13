@@ -172,7 +172,6 @@ impl App {
         }
         self.next_list = None;
         self.loading = Some("Loading bots…".into());
-        self.list_error = None;
         true
     }
 
@@ -229,6 +228,7 @@ impl App {
         {
             print!("\x07");
         }
+        self.list_error = None;
         self.loaded = true;
         self.data = data;
         let pos = self.rows().position(|r| r.key() == key);
@@ -260,13 +260,12 @@ impl App {
             }
             Update::List(result) => {
                 self.loading = None;
-                self.list_error = None;
                 self.next_list
                     .get_or_insert_with(|| Instant::now() + Duration::from_secs(7));
                 match result {
                     Ok(data) if self.editing.is_some() => self.deferred = Some(data),
                     Ok(data) => self.replace(data),
-                    Err(e) => self.list_error = Some(format!("List failed · r retry · {e}")),
+                    Err(e) => self.list_error = Some(e.to_string()),
                 }
             }
             Update::Detail(key, epoch, result) if epoch == self.epoch && key == self.key() => {
@@ -488,7 +487,6 @@ impl App {
             Char(ch @ ('n' | 'i' | 'm'))
                 if !self.sending && self.pending.is_none() && count > 0 =>
             {
-                self.right = true;
                 let action = match ch {
                     'n' => Action::New,
                     'm' => Action::Mail,
@@ -499,6 +497,7 @@ impl App {
                     Err(e) => self.status = e.to_string(),
                     Ok(()) => {
                         let key = draft_key(row, action);
+                        self.right = true;
                         self.drafts.entry(key).or_default().answer.clear();
                         self.editing = Some(action);
                     }
@@ -687,6 +686,74 @@ mod tests {
         assert_eq!(a.detail["entries"], json!([1]));
         assert_eq!(a.drafts[&key].text, "unsent");
         assert!(a.right);
+    }
+
+    #[test]
+    fn bot_preview_blocks_chat_actions_before_editing_or_changing_panes() {
+        for key in ['i', 'm'] {
+            let mut a = App::new("test".into());
+            a.support = Support::Known(
+                json!({"commands":[{"usage":"orca orchestration send --to","flags":["body-file","chat"]}]}),
+            );
+            let mut bot = chat().data.rows.remove(0);
+            bot.target = Target::Bot;
+            bot.state = "new".into();
+            let mut second = bot.clone();
+            second.bot.name = "Second".into();
+            update(
+                &mut a,
+                Update::Progress(Progress::Directory(vec![bot.clone(), second.clone()])),
+            );
+            let draft = draft_key(&bot, Action::New);
+            a.drafts.entry(draft.clone()).or_default().insert("keep");
+            press(&mut a, Char(key));
+            assert!(a.editing.is_none() && !a.right);
+            assert!(render(&mut a, 40).contains("Select a chat or press n"));
+            press(&mut a, Down);
+            assert_eq!(a.key(), second.key());
+            let mut data = chat().data;
+            data.rows.push(second.clone());
+            update(&mut a, Update::List(Ok(data)));
+            assert_eq!(a.key(), second.key());
+            assert!(a.editing.is_none() && a.deferred.is_none());
+            assert_eq!(a.drafts.len(), 1);
+            assert_eq!(a.drafts[&draft].text, "keep");
+            assert!(a.rows().any(|r| r.key() == bot.key()));
+        }
+    }
+
+    #[test]
+    fn list_health_and_operation_results_remain_visible_together() {
+        for width in [24, 40, 99, 100] {
+            for result in ["Accepted receipt", "Operation denied", "Error **literal**"] {
+                for partial in [true, false] {
+                    let mut a = chat();
+                    a.status = result.into();
+                    let label = if partial {
+                        let mut data = chat().data;
+                        data.warnings.push("offline".into());
+                        update(&mut a, Update::List(Ok(data)));
+                        "Partial"
+                    } else {
+                        update(&mut a, Update::List(Err(anyhow::anyhow!("offline"))));
+                        "List failed"
+                    };
+                    for refreshing in [false, true] {
+                        if refreshing {
+                            press(&mut a, Char('r'));
+                            assert!(a.begin_list(Instant::now()));
+                        }
+                        let text = render(&mut a, width);
+                        for expected in [result, label, "stale", "offline"] {
+                            assert!(text.contains(expected), "{width}: {expected}");
+                        }
+                    }
+                    update(&mut a, Update::List(Ok(chat().data)));
+                    let text = render(&mut a, width);
+                    assert!(text.contains(result) && !text.contains("offline"));
+                }
+            }
+        }
     }
 
     #[test]
