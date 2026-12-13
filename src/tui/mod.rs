@@ -52,7 +52,7 @@ struct App {
     loaded: bool,
     list_error: Option<String>,
     deferred: Option<Inbox>,
-    next_list: Instant,
+    next_list: Option<Instant>,
     next_read: Instant,
     start: Instant,
     scroll: Option<usize>,
@@ -86,7 +86,7 @@ impl App {
             loaded: false,
             list_error: None,
             deferred: None,
-            next_list: now,
+            next_list: Some(now),
             next_read: now,
             start: now,
             scroll: None,
@@ -129,6 +129,7 @@ impl App {
         {
             self.replace(data);
         }
+        self.sync_choices();
         if self.begin_list(now) {
             let (c, tx, run) = (c.clone(), tx.clone(), run.clone());
             tokio::spawn(async move {
@@ -163,9 +164,13 @@ impl App {
         }
     }
     fn begin_list(&mut self, now: Instant) -> bool {
-        if self.loading.is_some() || now < self.next_list || self.editing.is_some() {
+        if self.loading.is_some()
+            || self.next_list.is_none_or(|due| now < due)
+            || self.editing.is_some()
+        {
             return false;
         }
+        self.next_list = None;
         self.loading = Some("Loading bots…".into());
         self.list_error = None;
         true
@@ -256,7 +261,8 @@ impl App {
             Update::List(result) => {
                 self.loading = None;
                 self.list_error = None;
-                self.next_list = Instant::now() + Duration::from_secs(7);
+                self.next_list
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(7));
                 match result {
                     Ok(data) if self.editing.is_some() => self.deferred = Some(data),
                     Ok(data) => self.replace(data),
@@ -285,7 +291,7 @@ impl App {
                     Ok(value) => {
                         self.drafts.remove(&draft_key(&d.row, d.action));
                         self.status = format!("Accepted {}", receipt(&value).unwrap_or_default());
-                        self.next_list = Instant::now();
+                        self.next_list = Some(Instant::now());
                         self.next_read = Instant::now();
                         if matches!(d.action, Action::Send | Action::Now)
                             && matches!(d.row.target, Target::Chat(_))
@@ -422,7 +428,7 @@ impl App {
             Char('N') => self.notify = !self.notify,
             Char('t') => self.tools = !self.tools,
             Char('r') => {
-                self.next_list = Instant::now();
+                self.next_list = Some(Instant::now());
                 self.next_read = Instant::now()
             }
             Char('1'..='3') => {
@@ -544,7 +550,6 @@ pub async fn run(client: Process, run: Option<String>) -> Result<()> {
         while let Ok(u) = rx.try_recv() {
             app.apply(u, &client, &tx);
         }
-        app.sync_choices();
         app.poll(&client, &run, &tx);
         terminal.draw(|f| view::draw(f, &mut app))?;
         if event::poll(Duration::from_millis(100))? {
@@ -633,7 +638,7 @@ mod tests {
             assert!(render(&mut a, width).contains("Loading bots"));
             update(&mut a, Update::List(Err(anyhow::anyhow!("offline"))));
             assert!(render(&mut a, width).contains("List failed"));
-            assert!(!a.begin_list(a.next_list - Duration::from_secs(1)));
+            assert!(!a.begin_list(a.next_list.unwrap() - Duration::from_secs(1)));
             press(&mut a, Char('r'));
             assert!(a.begin_list(Instant::now()));
             update(&mut a, Update::List(Ok(Inbox::default())));
@@ -685,8 +690,41 @@ mod tests {
     }
 
     #[test]
+    fn refresh_during_load_queues_one_follow_up() {
+        let mut a = App::new("test".into());
+        assert!(a.begin_list(Instant::now()));
+        for _ in 0..2 {
+            press(&mut a, Char('r'));
+            assert!(!a.begin_list(Instant::now()));
+        }
+        update(&mut a, Update::List(Ok(Inbox::default())));
+        assert!(a.begin_list(Instant::now()));
+        update(&mut a, Update::List(Ok(Inbox::default())));
+        assert!(!a.begin_list(Instant::now()));
+    }
+
+    #[test]
+    fn deferred_gate_choices_are_current_before_drawing() {
+        let mut a = sample();
+        assert!(a.begin_list(Instant::now()));
+        a.data.rows[0].target = Target::Gate(json!({"id":"g","options":["accept"]}));
+        a.sync_choices();
+        a.right = true;
+        a.editing = Some(Action::Send);
+        assert_eq!(a.choices.options[0].label, "accept");
+        let mut data = sample().data;
+        data.rows[0].target = Target::Gate(json!({"id":"g","options":["defer"]}));
+        update(&mut a, Update::List(Ok(data)));
+        press(&mut a, Esc);
+        let (tx, _) = unbounded_channel();
+        a.poll(&Process::new(None, None), &None, &tx);
+        assert_eq!(a.choices.options[0].label, "defer");
+    }
+
+    #[test]
     fn completion_during_edit_keeps_new_chat_draft_on_bot() {
         let mut a = chat();
+        assert!(a.begin_list(Instant::now()));
         a.data.rows[0].target = Target::Bot;
         a.right = true;
         a.editing = Some(Action::New);
