@@ -21,6 +21,7 @@ use edit::Draft;
 
 enum Update {
     Capabilities(Support),
+    Progress(Progress),
     List(Result<Inbox>),
     Detail(String, u64, Result<Value>),
     Sent(Box<Delivery>, Result<Value>),
@@ -47,8 +48,11 @@ struct App {
     detail: Value,
     epoch: u64,
     reading: bool,
-    listing: bool,
-    next_list: Instant,
+    loading: Option<String>,
+    loaded: bool,
+    list_error: Option<String>,
+    deferred: Option<Inbox>,
+    next_list: Option<Instant>,
     next_read: Instant,
     start: Instant,
     scroll: Option<usize>,
@@ -78,8 +82,11 @@ impl App {
             detail: Value::Null,
             epoch: 0,
             reading: false,
-            listing: false,
-            next_list: now,
+            loading: None,
+            loaded: false,
+            list_error: None,
+            deferred: None,
+            next_list: Some(now),
             next_read: now,
             start: now,
             scroll: None,
@@ -88,7 +95,7 @@ impl App {
             editing: None,
             sending: false,
             pending: None,
-            status: "Loading…".into(),
+            status: String::new(),
             environment,
         }
     }
@@ -117,12 +124,20 @@ impl App {
     }
     fn poll(&mut self, c: &Process, run: &Option<String>, tx: &UnboundedSender<Update>) {
         let now = Instant::now();
-        if !self.listing && now >= self.next_list && self.editing.is_none() {
-            self.listing = true;
-            self.next_list = now + Duration::from_secs(7);
+        if self.editing.is_none()
+            && let Some(data) = self.deferred.take()
+        {
+            self.replace(data);
+        }
+        self.sync_choices();
+        if self.begin_list(now) {
             let (c, tx, run) = (c.clone(), tx.clone(), run.clone());
             tokio::spawn(async move {
-                let _ = tx.send(Update::List(inbox(&c, run.as_deref()).await));
+                let result = inbox(&c, run.as_deref(), |p| {
+                    let _ = tx.send(Update::Progress(p));
+                })
+                .await;
+                let _ = tx.send(Update::List(result));
             });
         }
         if !self.reading
@@ -148,59 +163,109 @@ impl App {
             });
         }
     }
+    fn begin_list(&mut self, now: Instant) -> bool {
+        if self.loading.is_some()
+            || self.next_list.is_none_or(|due| now < due)
+            || self.editing.is_some()
+        {
+            return false;
+        }
+        self.next_list = None;
+        self.loading = Some("Loading bots…".into());
+        true
+    }
+
+    fn replace(&mut self, mut data: Inbox) {
+        let key = self.key();
+        let selected = self.selected().map(|row| row.bot.clone());
+        data.retain_failed(&self.data.rows);
+        for row in &self.data.rows {
+            if matches!(row.target, Target::Bot)
+                && (self.drafts.contains_key(&draft_key(row, Action::New))
+                    || self
+                        .pending
+                        .as_ref()
+                        .is_some_and(|d| d.row.key() == row.key())
+                    || (self.right && key == row.key()))
+                && data
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r.target, Target::Chat(_)) && r.bot.same_address(&row.bot))
+                && !data.rows.iter().any(|r| r.key() == row.key())
+            {
+                data.rows.push(row.clone());
+            }
+        }
+        if self.loaded {
+            let old: HashMap<_, _> = self
+                .data
+                .rows
+                .iter()
+                .map(|r| (r.key(), (r.updated, r.unread)))
+                .collect();
+            for r in &mut data.rows {
+                if matches!(r.target, Target::Chat(_)) {
+                    let id = r.key();
+                    r.unread = id != key
+                        && (r.unread
+                            || old
+                                .get(&id)
+                                .is_none_or(|(time, unread)| *unread || r.updated > *time));
+                }
+            }
+            data.rows.sort_by_key(Row::priority);
+        }
+        if self.loaded
+            && self.notify
+            && data.rows.iter().any(|r| {
+                r.visible(0)
+                    && self
+                        .data
+                        .rows
+                        .iter()
+                        .all(|old| old.key() != r.key() || old.updated < r.updated)
+            })
+        {
+            print!("\x07");
+        }
+        self.list_error = None;
+        self.loaded = true;
+        self.data = data;
+        let pos = self.rows().position(|r| r.key() == key);
+        self.index = pos
+            .or_else(|| {
+                let old = selected.as_ref()?;
+                self.rows().position(|r| {
+                    matches!(&r.target, Target::Chat(c) if !c.closed) && r.bot.same_address(old)
+                })
+            })
+            .unwrap_or_default();
+        if pos.is_none() {
+            self.right = false;
+            self.reset();
+        }
+    }
+
     fn apply(&mut self, u: Update, c: &Process, tx: &UnboundedSender<Update>) {
         match u {
             Update::Capabilities(value) => self.support = value,
-            Update::List(result) => {
-                self.listing = false;
-                if self.editing.is_some() {
-                    return;
+            Update::Progress(Progress::Directory(rows)) => {
+                self.loading = Some(format!("Loading details · {} bots", rows.len()));
+                if self.data.rows.is_empty() {
+                    self.data.rows = rows;
                 }
+            }
+            Update::Progress(Progress::Details(done, total)) => {
+                self.loading = Some(format!("Loading details · {done}/{total} bots"));
+            }
+            Update::List(result) => {
+                self.loading = None;
+                self.next_list
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(7));
                 match result {
-                    Ok(mut data) => {
-                        let key = self.key();
-                        if !self.data.rows.is_empty() {
-                            let old: HashMap<_, _> = self
-                                .data
-                                .rows
-                                .iter()
-                                .map(|r| (r.key(), (r.updated, r.unread)))
-                                .collect();
-                            for r in &mut data.rows {
-                                if matches!(r.target, Target::Chat(_)) {
-                                    let id = r.key();
-                                    r.unread = id != key
-                                        && (r.unread
-                                            || old.get(&id).is_none_or(|(time, unread)| {
-                                                *unread || r.updated > *time
-                                            }));
-                                }
-                            }
-                            data.rows.sort_by_key(Row::priority);
-                        }
-                        if self.notify
-                            && data.rows.iter().any(|r| {
-                                r.visible(0)
-                                    && self
-                                        .data
-                                        .rows
-                                        .iter()
-                                        .all(|old| old.key() != r.key() || old.updated < r.updated)
-                            })
-                        {
-                            print!("\x07");
-                        }
-                        self.data = data;
-                        let pos = self.rows().position(|r| r.key() == key);
-                        self.index = pos.unwrap_or_default();
-                        if pos.is_none() {
-                            self.reset()
-                        }
-                        if self.status == "Loading…" {
-                            self.status.clear()
-                        }
-                    }
-                    Err(e) => self.status = e.to_string(),
+                    Ok(data) if self.editing.is_some() => self.deferred = Some(data),
+                    Ok(data) => self.replace(data),
+                    Err(e) => self.list_error = Some(e.to_string()),
                 }
             }
             Update::Detail(key, epoch, result) if epoch == self.epoch && key == self.key() => {
@@ -225,7 +290,7 @@ impl App {
                     Ok(value) => {
                         self.drafts.remove(&draft_key(&d.row, d.action));
                         self.status = format!("Accepted {}", receipt(&value).unwrap_or_default());
-                        self.next_list = Instant::now();
+                        self.next_list = Some(Instant::now());
                         self.next_read = Instant::now();
                         if matches!(d.action, Action::Send | Action::Now)
                             && matches!(d.row.target, Target::Chat(_))
@@ -362,7 +427,7 @@ impl App {
             Char('N') => self.notify = !self.notify,
             Char('t') => self.tools = !self.tools,
             Char('r') => {
-                self.next_list = Instant::now();
+                self.next_list = Some(Instant::now());
                 self.next_read = Instant::now()
             }
             Char('1'..='3') => {
@@ -372,9 +437,9 @@ impl App {
                     self.right = false
                 }
             }
-            Char('b') | Tab => self.right = !self.right,
+            Char('b') | Tab if count > 0 => self.right = !self.right,
             Char('h') | Left | Esc => self.right = false,
-            Char('l') | Right | Enter => self.right = true,
+            Char('l') | Right | Enter if count > 0 => self.right = true,
             Char('G') if self.right => self.scroll = None,
             Char('g') if self.right => self.scroll = Some(0),
             Char('G') => self.index = count.saturating_sub(1),
@@ -422,7 +487,6 @@ impl App {
             Char(ch @ ('n' | 'i' | 'm'))
                 if !self.sending && self.pending.is_none() && count > 0 =>
             {
-                self.right = true;
                 let action = match ch {
                     'n' => Action::New,
                     'm' => Action::Mail,
@@ -433,6 +497,7 @@ impl App {
                     Err(e) => self.status = e.to_string(),
                     Ok(()) => {
                         let key = draft_key(row, action);
+                        self.right = true;
                         self.drafts.entry(key).or_default().answer.clear();
                         self.editing = Some(action);
                     }
@@ -484,7 +549,6 @@ pub async fn run(client: Process, run: Option<String>) -> Result<()> {
         while let Ok(u) = rx.try_recv() {
             app.apply(u, &client, &tx);
         }
-        app.sync_choices();
         app.poll(&client, &run, &tx);
         terminal.draw(|f| view::draw(f, &mut app))?;
         if event::poll(Duration::from_millis(100))? {
@@ -529,26 +593,220 @@ mod tests {
     fn panes() {
         for (w, right, detail) in [
             (110, false, true),
+            (99, false, false),
+            (100, false, true),
             (60, false, false),
             (60, true, true),
             (100, true, true),
         ] {
             let mut a = sample();
             a.right = right;
-            let mut t = Terminal::new(TestBackend::new(w, 18)).unwrap();
-            t.draw(|f| view::draw(f, &mut a)).unwrap();
-            let text = t
-                .backend()
-                .buffer()
-                .content
-                .iter()
-                .map(|c| c.symbol())
-                .collect::<String>();
+            let text = render(&mut a, w);
             assert_eq!(text.contains("Deploy?"), detail);
             assert_eq!(text.contains("recommended"), detail);
             assert!(text.contains("Release"));
         }
     }
+    fn update(app: &mut App, change: Update) {
+        let (tx, _) = unbounded_channel();
+        app.apply(change, &Process::new(None, None), &tx);
+    }
+
+    fn render(app: &mut App, width: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(width, 18)).unwrap();
+        t.draw(|f| view::draw(f, app)).unwrap();
+        t.backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn empty_tabs_cannot_hide_the_list_and_failed_refresh_can_retry() {
+        for width in [99, 100] {
+            let mut a = App::new("test".into());
+            let start = Instant::now();
+            assert!(a.begin_list(start));
+            assert!(!a.begin_list(start + Duration::from_secs(30)));
+            for key in [Tab, Char('b'), Enter, Right, Char('l')] {
+                press(&mut a, key);
+                assert!(!a.right);
+            }
+            assert!(render(&mut a, width).contains("Loading bots"));
+            update(&mut a, Update::List(Err(anyhow::anyhow!("offline"))));
+            assert!(render(&mut a, width).contains("List failed"));
+            assert!(!a.begin_list(a.next_list.unwrap() - Duration::from_secs(1)));
+            press(&mut a, Char('r'));
+            assert!(a.begin_list(Instant::now()));
+            update(&mut a, Update::List(Ok(Inbox::default())));
+            assert!(render(&mut a, width).contains("Inbox empty"));
+            press(&mut a, Char('2'));
+            assert!(render(&mut a, width).contains("No chats or bots"));
+            assert!(!render(&mut a, width).contains("offline"));
+        }
+    }
+
+    #[test]
+    fn preview_selects_same_bot_and_refresh_keeps_chat_state() {
+        let mut a = App::new("test".into());
+        let mut b = chat().data.rows.remove(0);
+        let mut first = b.clone();
+        first.bot.name = "First".into();
+        first.target = Target::Bot;
+        b.target = Target::Bot;
+        update(
+            &mut a,
+            Update::Progress(Progress::Directory(vec![first.clone(), b])),
+        );
+        for key in ['1', '2'] {
+            press(&mut a, Char(key));
+            assert!(render(&mut a, 99).contains("Atlas"));
+        }
+        press(&mut a, Down);
+        let mut data = chat().data;
+        data.rows.insert(0, first.clone());
+        update(&mut a, Update::List(Ok(data)));
+        assert_eq!(a.key(), "chat:other");
+        assert!(!a.selected().unwrap().unread);
+        a.scroll = Some(7);
+        a.right = true;
+        a.detail = json!({"entries":[1]});
+        let epoch = a.epoch;
+        let key = draft_key(a.selected().unwrap(), Action::Send);
+        a.drafts.entry(key.clone()).or_default().insert("unsent");
+        update(&mut a, Update::Progress(Progress::Directory(vec![first])));
+        update(&mut a, Update::List(Err(anyhow::anyhow!("unreachable"))));
+        assert_eq!(a.key(), "chat:other");
+        update(&mut a, Update::List(Ok(chat().data)));
+        assert_eq!(a.index, 0);
+        assert_eq!(a.epoch, epoch);
+        assert_eq!(a.scroll, Some(7));
+        assert_eq!(a.detail["entries"], json!([1]));
+        assert_eq!(a.drafts[&key].text, "unsent");
+        assert!(a.right);
+    }
+
+    #[test]
+    fn bot_preview_blocks_chat_actions_before_editing_or_changing_panes() {
+        for key in ['i', 'm'] {
+            let mut a = App::new("test".into());
+            a.support = Support::Known(
+                json!({"commands":[{"usage":"orca orchestration send --to","flags":["body-file","chat"]}]}),
+            );
+            let mut bot = chat().data.rows.remove(0);
+            bot.target = Target::Bot;
+            bot.state = "new".into();
+            let mut second = bot.clone();
+            second.bot.name = "Second".into();
+            update(
+                &mut a,
+                Update::Progress(Progress::Directory(vec![bot.clone(), second.clone()])),
+            );
+            let draft = draft_key(&bot, Action::New);
+            a.drafts.entry(draft.clone()).or_default().insert("keep");
+            press(&mut a, Char(key));
+            assert!(a.editing.is_none() && !a.right);
+            assert!(render(&mut a, 40).contains("Select a chat or press n"));
+            press(&mut a, Down);
+            assert_eq!(a.key(), second.key());
+            let mut data = chat().data;
+            data.rows.push(second.clone());
+            update(&mut a, Update::List(Ok(data)));
+            assert_eq!(a.key(), second.key());
+            assert!(a.editing.is_none() && a.deferred.is_none());
+            assert_eq!(a.drafts.len(), 1);
+            assert_eq!(a.drafts[&draft].text, "keep");
+            assert!(a.rows().any(|r| r.key() == bot.key()));
+        }
+    }
+
+    #[test]
+    fn list_health_and_operation_results_remain_visible_together() {
+        for width in [24, 40, 99, 100] {
+            for result in ["Accepted receipt", "Operation denied", "Error **literal**"] {
+                for partial in [true, false] {
+                    let mut a = chat();
+                    a.status = result.into();
+                    let label = if partial {
+                        let mut data = chat().data;
+                        data.warnings.push("offline".into());
+                        update(&mut a, Update::List(Ok(data)));
+                        "Partial"
+                    } else {
+                        update(&mut a, Update::List(Err(anyhow::anyhow!("offline"))));
+                        "List failed"
+                    };
+                    for refreshing in [false, true] {
+                        if refreshing {
+                            press(&mut a, Char('r'));
+                            assert!(a.begin_list(Instant::now()));
+                        }
+                        let text = render(&mut a, width);
+                        for expected in [result, label, "stale", "offline"] {
+                            assert!(text.contains(expected), "{width}: {expected}");
+                        }
+                    }
+                    update(&mut a, Update::List(Ok(chat().data)));
+                    let text = render(&mut a, width);
+                    assert!(text.contains(result) && !text.contains("offline"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_during_load_queues_one_follow_up() {
+        let mut a = App::new("test".into());
+        assert!(a.begin_list(Instant::now()));
+        for _ in 0..2 {
+            press(&mut a, Char('r'));
+            assert!(!a.begin_list(Instant::now()));
+        }
+        update(&mut a, Update::List(Ok(Inbox::default())));
+        assert!(a.begin_list(Instant::now()));
+        update(&mut a, Update::List(Ok(Inbox::default())));
+        assert!(!a.begin_list(Instant::now()));
+    }
+
+    #[test]
+    fn deferred_gate_choices_are_current_before_drawing() {
+        let mut a = sample();
+        assert!(a.begin_list(Instant::now()));
+        a.data.rows[0].target = Target::Gate(json!({"id":"g","options":["accept"]}));
+        a.sync_choices();
+        a.right = true;
+        a.editing = Some(Action::Send);
+        assert_eq!(a.choices.options[0].label, "accept");
+        let mut data = sample().data;
+        data.rows[0].target = Target::Gate(json!({"id":"g","options":["defer"]}));
+        update(&mut a, Update::List(Ok(data)));
+        press(&mut a, Esc);
+        let (tx, _) = unbounded_channel();
+        a.poll(&Process::new(None, None), &None, &tx);
+        assert_eq!(a.choices.options[0].label, "defer");
+    }
+
+    #[test]
+    fn completion_during_edit_keeps_new_chat_draft_on_bot() {
+        let mut a = chat();
+        assert!(a.begin_list(Instant::now()));
+        a.data.rows[0].target = Target::Bot;
+        a.right = true;
+        a.editing = Some(Action::New);
+        let key = draft_key(a.selected().unwrap(), Action::New);
+        press(&mut a, Char('x'));
+        update(&mut a, Update::List(Ok(chat().data)));
+        assert_eq!(a.data.rows.len(), 1);
+        press(&mut a, Esc);
+        let (tx, _) = unbounded_channel();
+        a.poll(&Process::new(None, None), &None, &tx);
+        assert_eq!(a.data.rows.len(), 2);
+        assert!(matches!(a.selected().unwrap().target, Target::Bot));
+        assert_eq!(a.drafts[&key].text, "x");
+    }
+
     #[test]
     fn stale_and_delta() {
         let mut a = sample();

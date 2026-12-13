@@ -58,7 +58,7 @@ pub async fn run() -> Result<()> {
     match args.command {
         None => tui::run(client, args.run).await?,
         Some(Command::Inbox { json }) => {
-            let inbox = inbox(&client, args.run.as_deref()).await?;
+            let inbox = inbox(&client, args.run.as_deref(), |_| {}).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&inbox)?)
             } else {
