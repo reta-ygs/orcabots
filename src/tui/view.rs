@@ -196,6 +196,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 Line::from(vec![
                     format!("{} ", r.bot.name).cyan(),
                     match r.state.as_str() {
+                        "new" if !app.loaded && app.loading.is_some() => "loading".yellow(),
                         "needs-you" | "blocked" | "pending" => r.state.clone().yellow(),
                         "working" => r.state.clone().green(),
                         _ => r.state.clone().gray(),
@@ -215,11 +216,27 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     }),
             )
             .highlight_style(Style::default().bg(Color::DarkGray).bold());
+        let empty = app.selected().is_none();
         f.render_stateful_widget(
             list,
             left,
             &mut ListState::default().with_selected(Some(app.index)),
         );
+        if empty {
+            let label = if let Some(message) = app.loading.as_deref() {
+                message
+            } else if app.list_error.is_some() {
+                "List failed · r retry"
+            } else if !app.data.warnings.is_empty() {
+                "No rows · partial results"
+            } else {
+                ["Inbox empty", "No chats or bots", "No items"][app.tab]
+            };
+            f.render_widget(
+                Paragraph::new(label).yellow(),
+                left.inner(Margin::new(1, 1)),
+            );
+        }
     }
     if (wide || app.right)
         && let Some(row) = app.selected().cloned()
@@ -305,10 +322,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             "Unknown · {confirm}{retry} · {} {}",
             d.row.bot.name, d.row.title
         )
+    } else if let Some(error) = &app.list_error {
+        error.clone()
     } else if !app.status.is_empty() {
         app.status.clone()
     } else {
-        app.data.warnings.first().cloned().unwrap_or_default()
+        app.loading
+            .clone()
+            .or_else(|| app.data.warnings.first().map(|w| format!("Partial · {w}")))
+            .unwrap_or_default()
     };
     f.render_widget(Paragraph::new(message).yellow(), status);
     let hint = if app.editing.is_some() {

@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Reverse;
+use tokio::task::JoinSet;
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -14,6 +15,12 @@ pub struct Bot {
     pub specialty: Option<String>,
 }
 impl Bot {
+    pub fn same_address(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.id == other.id
+            && self.server == other.server
+            && self.client == other.client
+    }
     pub fn remote(&self) -> bool {
         self.server.is_some() || self.client.is_some()
     }
@@ -99,6 +106,45 @@ pub fn session(id: &str) -> String {
 pub struct Inbox {
     pub rows: Vec<Row>,
     pub warnings: Vec<String>,
+    #[serde(skip)]
+    missing: Vec<Missing>,
+}
+
+enum Missing {
+    Gates,
+    Chats(Bot),
+    Items(Bot),
+}
+
+impl Inbox {
+    pub fn retain_failed(&mut self, previous: &[Row]) {
+        for source in &self.missing {
+            if let Missing::Chats(bot) = source
+                && previous.iter().any(|r| {
+                    bot.same_address(&r.bot) && matches!(&r.target, Target::Chat(c) if !c.closed)
+                })
+            {
+                self.rows
+                    .retain(|r| !matches!(r.target, Target::Bot) || !bot.same_address(&r.bot));
+            }
+            self.rows.extend(
+                previous
+                    .iter()
+                    .filter(|row| match (source, &row.target) {
+                        (Missing::Gates, Target::Gate(_)) => true,
+                        (Missing::Chats(bot), Target::Chat(_))
+                        | (Missing::Items(bot), Target::Item(_)) => bot.same_address(&row.bot),
+                        _ => false,
+                    })
+                    .cloned(),
+            );
+        }
+    }
+}
+
+pub enum Progress {
+    Directory(Vec<Row>),
+    Details(usize, usize),
 }
 
 #[derive(Default)]
@@ -190,17 +236,94 @@ pub async fn chats(client: &impl OrcaClient, bot: &Bot) -> Result<Vec<Chat>> {
         .await?;
     Ok(serde_json::from_value(data["chats"].clone())?)
 }
-pub async fn inbox(client: &impl OrcaClient, run: Option<&str>) -> Result<Inbox> {
+const BOT_CONCURRENCY: usize = 3;
+
+fn directory(bots: &[Bot]) -> Vec<Row> {
+    bots.iter()
+        .map(|bot| {
+            let remote = bot.remote();
+            let duplicate = bots
+                .iter()
+                .filter(|b| !b.remote() && b.name == bot.name)
+                .count()
+                > 1;
+            Row {
+                bot: bot.clone(),
+                title: if let Some(host) = bot.server.as_ref().or(bot.client.as_ref()) {
+                    format!("{} @ {}", bot.name, host)
+                } else {
+                    bot.name.clone()
+                },
+                state: if remote {
+                    "server"
+                } else if duplicate {
+                    "ambiguous"
+                } else {
+                    "new"
+                }
+                .into(),
+                updated: 0,
+                unread: false,
+                target: Target::Bot,
+            }
+        })
+        .collect()
+}
+
+struct BotDetails {
+    chats: Result<Vec<Chat>>,
+    items: Result<Vec<Row>>,
+}
+
+async fn load_bots(
+    client: &(impl OrcaClient + Clone + Send + 'static),
+    progress: impl Fn(Progress),
+) -> Result<Vec<(Row, Option<BotDetails>)>> {
+    let rows = directory(&bots(client).await?);
+    progress(Progress::Directory(rows.clone()));
+    let mut results: Vec<_> = rows.into_iter().map(|row| (row, None)).collect();
+    let pending: Vec<_> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, (row, _))| row.state == "new")
+        .map(|(index, (row, _))| (index, row.bot.clone()))
+        .collect();
+    let total = pending.len();
+    let mut pending = pending.into_iter();
+    let mut tasks = JoinSet::new();
+    for done in 1..=total {
+        while tasks.len() < BOT_CONCURRENCY
+            && let Some((index, bot)) = pending.next()
+        {
+            let c = client.clone();
+            tasks.spawn(async move {
+                let (chats, items) = tokio::join!(chats(&c, &bot), items(&c, &bot));
+                (index, BotDetails { chats, items })
+            });
+        }
+        let (index, details) = tasks.join_next().await.context("Missing bot task")??;
+        results[index].1 = Some(details);
+        progress(Progress::Details(done, total));
+    }
+    Ok(results)
+}
+
+pub async fn inbox(
+    client: &(impl OrcaClient + Clone + Send + 'static),
+    run: Option<&str>,
+    progress: impl Fn(Progress),
+) -> Result<Inbox> {
     let mut result = Inbox::default();
     let mut gates = vec!["orchestration", "gate-list", "--full"];
     if let Some(id) = run {
         gates.extend(["--run", id]);
     }
-    let (bots, agents, gate) = tokio::join!(
-        bots(client),
-        client.call(&["agent", "list"], None),
-        client.call(&gates, None)
-    );
+    let (bots, (agents, gate)) = tokio::try_join!(load_bots(client, progress), async {
+        Ok(tokio::join!(
+            client.call(&["agent", "list"], None),
+            client.call(&gates, None)
+        ))
+    })?;
     let agents = agents.unwrap_or_else(|e| {
         result.warnings.push(e.to_string());
         Value::Null
@@ -223,20 +346,16 @@ pub async fn inbox(client: &impl OrcaClient, run: Option<&str>) -> Result<Inbox>
                 }
             }
         }
-        Err(e) => result.warnings.push(format!("Gates: {e}")),
+        Err(e) => {
+            result.missing.push(Missing::Gates);
+            result.warnings.push(format!("Gates: {e}"));
+        }
     }
-    let bots = bots?;
-    for bot in &bots {
-        let remote = bot.remote();
-        let duplicate = bots
-            .iter()
-            .filter(|b| !b.remote() && b.name == bot.name)
-            .count()
-            > 1;
+    for (row, pair) in bots {
+        let bot = &row.bot;
         let mut has_chat = false;
-        if !remote && !duplicate {
-            let (list, items) = tokio::join!(chats(client, bot), items(client, bot));
-            match list {
+        if let Some(details) = pair {
+            match details.chats {
                 Ok(list) => {
                     for chat in list {
                         has_chat |= !chat.closed;
@@ -259,38 +378,21 @@ pub async fn inbox(client: &impl OrcaClient, run: Option<&str>) -> Result<Inbox>
                         });
                     }
                 }
-                Err(e) => result.warnings.push(format!("{}: {e}", bot.name)),
+                Err(e) => {
+                    result.missing.push(Missing::Chats(bot.clone()));
+                    result.warnings.push(format!("{}: {e}", bot.name));
+                }
             }
-            match items {
+            match details.items {
                 Ok(mut rows) => result.rows.append(&mut rows),
-                Err(e) => result.warnings.push(format!("{}: {e}", bot.name)),
+                Err(e) => {
+                    result.missing.push(Missing::Items(bot.clone()));
+                    result.warnings.push(format!("{}: {e}", bot.name));
+                }
             }
         }
         if !has_chat {
-            let title = if remote {
-                format!(
-                    "{} @ {}",
-                    bot.name,
-                    bot.server.as_ref().or(bot.client.as_ref()).unwrap()
-                )
-            } else {
-                bot.name.clone()
-            };
-            result.rows.push(Row {
-                bot: bot.clone(),
-                title,
-                state: if remote {
-                    "server"
-                } else if duplicate {
-                    "ambiguous"
-                } else {
-                    "new"
-                }
-                .into(),
-                updated: 0,
-                unread: false,
-                target: Target::Bot,
-            });
+            result.rows.push(row);
         }
     }
     result.rows.sort_by_key(Row::priority);
@@ -463,6 +565,90 @@ pub async fn wait(client: &impl OrcaClient, id: &str) -> Result<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[derive(Clone)]
+    struct Delayed {
+        permits: std::sync::Arc<tokio::sync::Semaphore>,
+        started: tokio::sync::mpsc::UnboundedSender<String>,
+    }
+
+    impl OrcaClient for Delayed {
+        async fn call(&self, args: &[&str], _: Option<&str>) -> Result<Value> {
+            match args {
+                ["bot", "list"] => {
+                    Ok(json!({"bots":[{"name":"A"},{"name":"B"},{"name":"C"},{"name":"D"}]}))
+                }
+                ["bot", "chats", "--bot", name, ..] => {
+                    self.started.send(name.to_string()).unwrap();
+                    self.permits.acquire().await.unwrap().forget();
+                    ensure!(*name != "A", "unavailable");
+                    Ok(json!({"chats":[{"id":name}]}))
+                }
+                ["bot", "item", "list", "--bot", "B", ..] => anyhow::bail!("items unavailable"),
+                ["orchestration", ..] => anyhow::bail!("no gates"),
+                _ => Ok(json!({})),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_precedes_bounded_details_and_partial_failures_keep_history() {
+        let (started, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let client = Delayed {
+            started,
+            permits: permits.clone(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move { inbox(&client, None, |p| tx.send(p).unwrap()).await });
+        let Some(Progress::Directory(rows)) = rx.recv().await else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 4);
+        for _ in 0..BOT_CONCURRENCY {
+            calls.recv().await.unwrap();
+        }
+        tokio::task::yield_now().await;
+        assert!(calls.try_recv().is_err() && !task.is_finished());
+        permits.add_permits(4);
+        for n in 1..=4 {
+            assert!(matches!(rx.recv().await, Some(Progress::Details(done,4)) if done == n));
+        }
+        let mut data = task.await.unwrap().unwrap();
+        assert_eq!(data.warnings.len(), 3);
+        assert_eq!(
+            data.rows
+                .iter()
+                .map(|r| r.bot.name.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "B", "C", "D"]
+        );
+        assert_eq!(
+            serde_json::to_value(&data)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .len(),
+            2
+        );
+        let mut previous = rows;
+        previous[0].target = Target::Chat(Chat {
+            id: "kept".into(),
+            ..Default::default()
+        });
+        previous[1].target = Target::Item(json!({"uid":"cached"}));
+        previous[2].target = Target::Chat(Chat {
+            id: "gone".into(),
+            ..Default::default()
+        });
+        previous[3].target = Target::Gate(json!({"id":"pending"}));
+        data.retain_failed(&previous);
+        assert_eq!(data.rows.len(), 6);
+        for key in ["chat:kept", "item:cached", "gate:pending", "chat:C"] {
+            assert!(data.rows.iter().any(|r| r.key() == key));
+        }
+        assert!(!data.rows.iter().any(|r| r.key() == "chat:gone"));
+    }
 
     struct Fake;
     impl OrcaClient for Fake {
