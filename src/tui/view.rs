@@ -261,10 +261,19 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         [body, body]
     };
     if wide || !app.right {
-        let rows = app.rows().map(|r| {
+        let capacity = usize::from(left.height.saturating_sub(2) / 2);
+        let offset = (app.index + 1).saturating_sub(capacity.max(1));
+        let mut previous: Option<&Bot> = None;
+        let rows = app.rows().skip(offset).map(|r| {
+            let label = if previous.is_some_and(|bot| bot.same_address(&r.bot)) {
+                "  ↳ ".to_owned()
+            } else {
+                format!("{} ", r.bot.name)
+            };
+            previous = Some(&r.bot);
             ListItem::new(vec![
                 Line::from(vec![
-                    format!("{} ", r.bot.name).cyan(),
+                    label.cyan().bold(),
                     match r.state.as_str() {
                         "new" if !app.loaded && app.loading.is_some() => "loading".yellow(),
                         "needs-you" | "blocked" | "pending" => r.state.clone().yellow(),
@@ -290,7 +299,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         f.render_stateful_widget(
             list,
             left,
-            &mut ListState::default().with_selected(Some(app.index)),
+            &mut ListState::default().with_selected(Some(app.index - offset)),
         );
         if empty {
             let label = if let Some(message) = app.loading.as_deref() {
