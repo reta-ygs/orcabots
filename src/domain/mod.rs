@@ -15,11 +15,11 @@ pub struct Bot {
     pub specialty: Option<String>,
 }
 impl Bot {
+    pub fn address(&self) -> (&str, &str, &Option<Value>, &Option<Value>) {
+        (&self.name, &self.id, &self.server, &self.client)
+    }
     pub fn same_address(&self, other: &Self) -> bool {
-        self.name == other.name
-            && self.id == other.id
-            && self.server == other.server
-            && self.client == other.client
+        self.address() == other.address()
     }
     pub fn remote(&self) -> bool {
         self.server.is_some() || self.client.is_some()

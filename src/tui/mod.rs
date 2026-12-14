@@ -100,7 +100,16 @@ impl App {
         }
     }
     fn rows(&self) -> impl Iterator<Item = &Row> {
-        self.data.rows.iter().filter(|r| r.visible(self.tab))
+        let mut groups: Vec<Vec<&Row>> = Vec::new();
+        let mut indices = HashMap::new();
+        for row in self.data.rows.iter().filter(|r| r.visible(self.tab)) {
+            let index = *indices.entry(row.bot.address()).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[index].push(row);
+        }
+        groups.into_iter().flatten()
     }
     fn selected(&self) -> Option<&Row> {
         self.rows().nth(self.index)
@@ -878,6 +887,50 @@ mod tests {
         };
         a.apply(Update::Sent(Box::new(d), Err(err.into())), &c, &tx);
     }
+    #[test]
+    fn bot_groups_keep_priority_selection_and_visible_labels() {
+        let mut a = chat();
+        let mut data = chat().data;
+        let mut middle = data.rows[0].clone();
+        middle.bot.name = "Beacon".into();
+        middle.target = Target::Chat(Chat {
+            id: "middle".into(),
+            ..Default::default()
+        });
+        data.rows.push(middle);
+        for i in 0..8 {
+            let mut row = data.rows[0].clone();
+            row.target = Target::Chat(Chat {
+                id: format!("extra{i}"),
+                closed: i == 7,
+                ..Default::default()
+            });
+            data.rows.push(row);
+        }
+        a.replace(data);
+        for tab in ['1', '2'] {
+            press(&mut a, Char(tab));
+            let text = render(&mut a, 60);
+            assert_eq!(text.matches("Atlas").count(), 1);
+            assert!(text.contains("↳"));
+            press(&mut a, Down);
+            assert_eq!(a.key(), "chat:extra0");
+            press(&mut a, Char('G'));
+            assert_eq!(a.key(), "chat:middle");
+            let text = render(&mut a, 60);
+            assert!(text.contains("Atlas") && text.contains("Beacon"));
+            press(&mut a, Up);
+            assert_eq!(
+                a.key(),
+                if tab == '1' {
+                    "chat:extra6"
+                } else {
+                    "chat:extra7"
+                }
+            );
+        }
+    }
+
     fn chat() -> App {
         let mut a = sample();
         a.data.rows[0].target = Target::Chat(Chat {
